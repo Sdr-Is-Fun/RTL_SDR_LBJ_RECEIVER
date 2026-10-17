@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """
-链路:
-  RTL 960k IQ → IQ校正 → DDC(50k + AFC) → HB÷2 → HB÷2 → 240k
-  → 信道滤波 → FIR÷5 → 48k → FM鉴频 → AFC/DC校正 → DPLL/LBJ解码
+SDR-LBJ — 基于 RTL-SDR / rtl_tcp 的 LBJ 列车接近预警信息接收程序
+==========================================================================
+821.2375 MHz，POCSAG 1200 bps 直接调频。固定 960 kS/s IQ 采样。
+
+接收链路:
+  RTL IQ → IQ 校正 → DDC (50 kHz DC 避让 + AFC) → 半带抽取 → 信道滤波 → FIR 抽取 → 48 kS/s
+  → [宽带捕获 | 窄带解码] → FM 鉴频 → 导前码 AFC / DC 校正 → 高斯平滑 → DPLL 位同步
+  → POCSAG 同步 / BCH 纠错 → LBJ 解析 (短报文与详细报文同批次配对) → 界面显示 / 到达时间估算
+
+参数和用法见 README。
 """
 from __future__ import annotations
 import argparse, os, sys, time, socket, struct, threading, re, unicodedata, queue
@@ -25,7 +32,7 @@ PPM           = 1
 TCP_HOST      = "127.0.0.1"
 TCP_PORT      = 1234
 
-# v15 固定 960 kS/s 工作点
+# 固定 960 kS/s 工作点
 RTL_SAMPLE_RATE      = 960_000
 HALFBAND_STAGES      = 2
 MID_RATE             = 240_000
@@ -36,9 +43,9 @@ DEFAULT_AFC_MAX_HZ   = 8_000.0
 DEFAULT_RSSI_THRESHOLD_DB = -55.0
 DEFAULT_RSSI_HYST_DB      = 4.0
 DEFAULT_RSSI_HOLD_MS      = 700.0
-DEFAULT_RSSI_MARGIN_DB    = 3.0     # V16.2 自动门控：高出底噪多少 dB 打开
-DEFAULT_BW_NARROW_KHZ     = 20.0    # V16.2 窄带解码带宽
-DEFAULT_FM_CLIP           = 0.45    # V16.3 送 DPLL 前限幅 (≈10.8 kHz，大于 4.5k 频偏 + 6k 未修正频偏)
+DEFAULT_RSSI_MARGIN_DB    = 3.0     # 自动门控：高出底噪多少 dB 打开
+DEFAULT_BW_NARROW_KHZ     = 20.0    # 窄带解码带宽
+DEFAULT_FM_CLIP           = 0.45    # 送 DPLL 前限幅 (≈10.8 kHz，大于 4.5k 频偏 + 6k 未修正频偏)
 DEFAULT_ETA_MAX_SECONDS   = 6 * 3600
 
 R820T_GAINS = [
@@ -138,7 +145,15 @@ def get_keypress():
 # ═══════════════════════════════════════════════════════════
 def get_train_category(train_no, is_detailed):
     if not train_no or train_no in ("等待信号...","----"): return "等待信号..."
+    # 只收到详细报文、配不上车次的条目
+    if train_no.startswith("车次未知"):
+        return "车次未知"
     tn=train_no.replace(" ","").strip().upper()
+    # 规范 8.1.7 / 8.1.8 规定的特殊车次
+    if tn == "88888":
+        return "不明车次"
+    if tn == "99998":
+        return "出入库检测"
     for p,c in [('K',"快速旅客列车"),('Z',"直达特快列车"),('T',"特快旅客列车"),
         ('G',"高速动车组"),('D',"动车组列车"),('C',"城际动车组"),('X',"行包货物列车"),('Y',"旅游旅客列车")]:
         if tn.startswith(p): return c
@@ -405,11 +420,7 @@ class ArrivalEstimator:
 
 
 # ═══════════════════════════════════════════════════════════
-#  DSP 前端组件 v15.0 — 性能优化 + 去冗余
-#  对照 SX1276 链路: IQ校正→DDC→抽取→信道滤波→FM鉴频→直出
-#  去除: AGC(DPLL内部自适应) / AudioDCRemover(鉴频输出零均值)
-#        / 硬限幅(FM不需要) / RSSI重滤波(仅轻量显示)
-#  优化: 复数lfilter(调用减半) / DDC相位float64(大块精度)
+#  DSP 前端组件: IQ校正→DDC→抽取→信道滤波→FM鉴频
 # ═══════════════════════════════════════════════════════════
 class IQCorrector:
     """RTL-SDR I/Q校正: DC泄漏去除 + 增益不平衡补偿"""
@@ -457,7 +468,7 @@ class DDC:
         return iq * lo
 
 class DelayLine:
-    """整数样点延迟线 (V16.2，用于宽/窄两路鉴频输出对齐)。"""
+    """整数样点延迟线 (用于宽/窄两路鉴频输出对齐)。"""
     def __init__(self, d):
         self.d = int(d)
         self._buf = np.zeros(self.d, dtype=np.float32)
@@ -492,7 +503,7 @@ def _decimate_keep_phase(out, d, phase):
     return y, (phase - n) % d
 
 class HalfbandDec:
-    """半带抽取 — 复数lfilter + 2倍下采样 (V16.1: 抽取相位跨块连续)"""
+    """半带抽取 — 复数lfilter + 2倍下采样，抽取相位跨块连续"""
     def __init__(self, nt=63):
         self.h=firwin(nt,0.25,window="blackmanharris").astype(np.float32)
         self._z=np.zeros(nt-1,dtype=np.complex64)
@@ -503,10 +514,9 @@ class HalfbandDec:
         return y
 
 class FIRDec:
-    """FIR抽取 — 复数lfilter + N倍下采样 (V16.1: 抽取相位跨块连续)
+    """FIR抽取 — 复数lfilter + N倍下采样，抽取相位跨块连续
 
-    960k 链路下每块 16384 点进入 ÷5，不能整除；旧版 out[::5] 每块从 0 开始，
-    块边界处间隔变成 4 个输入样点，导致鉴频出现 0.8 倍异常值、等效采样率 ≈48.003k。
+    每块 16384 点进入 ÷5 不能整除，必须保存抽取相位，否则块边界处采样间隔会变成 4。
     """
     def __init__(self, sr_in, sr_out):
         self.d=sr_in//sr_out; cut=sr_out/2*0.9; tw=sr_out*0.1
@@ -532,7 +542,7 @@ class FMDemod:
 
 
 class NoiseFloorTracker:
-    """RSSI 底噪跟踪 (V16.2)。
+    """RSSI 底噪跟踪。
 
     最近 window_s 秒内所有块 RSSI 的低分位数 (默认 20%) 作为底噪。
     所有块都参与统计 (包括门控打开时)，因此门控不会因为底噪抬升而永远卡在打开状态；
@@ -564,11 +574,11 @@ class RSSIGate:
     RSSI 只决定是否允许接收机工作，不直接参与 FSK 0/1 判决。
     有效后会保持 hold_ms，避免包中 RSSI 短时跌落导致 DPLL 被切碎。
 
-    V16.2 新增自动模式 (auto=True，默认)：
+    自动模式 (auto=True，默认)：
       分别跟踪宽带 RSSI 和窄带 RSSI 的底噪，判决量 = max(宽带高出底噪, 窄带高出底噪)。
       高出 ≥ margin_db 打开，低于 off_margin_db 开始计保持时间。
       窄带判决量对弱信号更灵敏 (噪声少 ~2.4 dB)，宽带判决量保证大频偏信号也能打开门控。
-      固定模式 (auto=False) 与 V16 完全相同：宽带 RSSI 与绝对阈值 on_db 比较。
+    固定模式 (auto=False)：宽带 RSSI 与绝对阈值 on_db 比较。
     """
     def __init__(self, on_db=DEFAULT_RSSI_THRESHOLD_DB, hysteresis_db=DEFAULT_RSSI_HYST_DB,
                  hold_ms=DEFAULT_RSSI_HOLD_MS, confirm_blocks=1, enabled=True,
@@ -592,7 +602,7 @@ class RSSIGate:
         self.state = "BYPASS" if not self.enabled else "OFF"
 
     def set_threshold(self, on_db):
-        """设定绝对阈值并切换到固定模式 (V16 行为)。"""
+        """设定绝对阈值并切换到固定模式。"""
         self.on_db = float(on_db)
         self.off_db = self.on_db - self.hysteresis_db
         self.auto = False
@@ -693,11 +703,9 @@ class PreambleAFC:
     本模块只在检测到强交替特征时反馈 DDC/NCO；同时保留一个慢速 DC 校正，
     防止残余频偏直接推偏 DPLL 判决门限。
 
-    V16.1:
-      - 捕获/跟踪两段式。每包 (reset 后) 首个 score >= acq_score 的导前码块，
+    - 捕获/跟踪两段式。每包 (reset 后) 首个 score >= acq_score 的导前码块，
         按估计值一次性修正 NCO (增益 1，仅受 ±max_afc_hz 限制)；之后回到
-        loop_gain + max_step_hz 的精跟踪。旧版单步 350 Hz 限幅下，一次 480 ms
-        导前码最多只能拉回约 2.4 kHz，达不到 ±8 kHz。
+        loop_gain + max_step_hz 的精跟踪。
       - NCO 移动 delta Hz 后，下一块鉴频输出的 DC 会同步减少 delta*2/fs，
         因此 dc_norm 同步扣减，避免导前码结束后 (alpha=0.01) 数据段被反向推偏。
       - 本块输出使用 NCO 移动前的 dc_norm (本块样点是在旧 NCO 下产生的)。
@@ -721,7 +729,7 @@ class PreambleAFC:
         self.last_score = 0.0
         self.updated = False
         self.enabled = True
-        # V16.2 双带宽：最近一次导前码估计后的残余频偏 (None = 本包还没见到导前码)
+        # 双带宽：最近一次导前码估计后的残余频偏 (None = 本包还没见到导前码)
         self.resid_hz = None
         self.est_path = "-"
         self.blk_err_w_hz = None
@@ -772,11 +780,11 @@ class PreambleAFC:
         return dc_now, score
 
     def process(self, y, ddc: DDC, update_allowed=True):
-        """单路径接口 (与 V16.1 相同)。"""
+        """单路径接口。"""
         return self.process_dual(y, None, ddc, update_allowed)[0]
 
     def process_dual(self, y_w, y_n, ddc: DDC, update_allowed=True, nco_update=True):
-        """V16.2 双带宽。y_w: 宽带鉴频输出；y_n: 窄带鉴频输出 (与 y_w 时间对齐，可为 None)。
+        """双带宽。y_w: 宽带鉴频输出；y_n: 窄带鉴频输出 (与 y_w 时间对齐，可为 None)。
 
         两路各自算导前码得分，用得分高的一路估计频偏：信号在窄带内时窄带噪声少、得分高；
         频偏大到窄带切掉一部分信号时窄带得分下降，自动改用宽带估计 (捕获)。
@@ -824,7 +832,7 @@ class PreambleAFC:
         out = _sub()
 
         if score >= self.min_alt_score and not nco_update:
-            # V16.3 比特级 AFC 模式：块统计量不再直接改 NCO，但仍按 V16.2 的方式给出残余频偏
+            # 比特级 AFC 模式：块统计量不直接改 NCO，只给出残余频偏
             # (取得分高的一路)，用于选择宽/窄解码路径。否则路径只能看宽带块均值，
             # 宽带内有强载波干扰时会被拉到宽带，鉴频器被干扰捕获，导前码均值变成干扰频率。
             self.last_err_hz = float(np.clip(dc_now * self.fs * 0.5, -self.max_afc_hz, self.max_afc_hz))
@@ -868,9 +876,7 @@ class PreambleAFC:
 
 
 # ═══════════════════════════════════════════════════════════
-#  融合前端 v15.0 — 去AGC/去DC去除/轻量RSSI
-#  链路: IQ校正→DDC→HB抽取→信道滤波→FIR抽取→FM鉴频→直出
-#  对照SX1276: ④信道滤波→⑩鉴频→⑪位同步(DPLL在解码器中)
+#  前端: IQ校正→DDC→HB抽取→信道滤波→FIR抽取→FM鉴频
 # ═══════════════════════════════════════════════════════════
 class SDRFrontendFSK:
     def __init__(self, sample_rate=RTL_SAMPLE_RATE, halfband_n=HALFBAND_STAGES, mid_rate=MID_RATE,
@@ -894,7 +900,7 @@ class SDRFrontendFSK:
                                fast_acquire=afc_fast_acquire)
         self.afc.enabled = bool(afc_enable)
 
-        # V16.2 双带宽：宽带 (bw) 负责捕获导前码/估计大频偏，窄带 (bw_narrow) 负责解码。
+        # 双带宽：宽带 (bw) 负责捕获导前码/估计大频偏，窄带 (bw_narrow) 负责解码。
         # 窄带滤波器放在 48k 之后 (约 97 tap，算量很小)；宽带鉴频输出延迟同样的群时延，
         # 两路逐样点对齐，包中途切换路径不会错位。
         self.bw = float(bw)
@@ -926,7 +932,7 @@ class SDRFrontendFSK:
           - 本包已见导前码：最近一次导前码估计后的残余频偏 ≤ 容限；
           - 本包还没见导前码 (弱信号/导前码漏检)：宽带本块均值 ≤ 0.75×容限。
             弱信号下噪声样点围绕 0 分布，会把均值往 0 拉 (5 kHz 频偏约读成 4.1 kHz)，
-            所以这里取得保守一些；拿不准时走宽带，至少不比 V16.1 差。"""
+            所以这里取得保守一些；拿不准时走宽带。"""
         if self.nar_flt is None:
             return False
         r = self.afc.resid_hz
@@ -937,7 +943,7 @@ class SDRFrontendFSK:
 
     def process(self, iq, rssi_gate=None, afc_frozen=False):
         """返回 (归一化浮点基带, 平均RSSI_dB, RSSI门控是否有效)。
-        afc_frozen：V16.3，解码器已收到同步字，本包内冻结 AFC/DC 估计并保持解码路径不变。"""
+        afc_frozen：解码器已收到同步字，本包内冻结 AFC/DC 估计并保持解码路径不变。"""
         x = self.iq_corr.process(iq)
         x = self.ddc.process(x)
         for h in self.hbs:
@@ -968,12 +974,12 @@ class SDRFrontendFSK:
         self.last_path = "N" if use_n else "W"
         out = y_n if use_n else y_w
         if self.fm_clip > 0.0:
-            # V16.3：限幅 FM 尖峰，减小单个"点击"对 DPLL 峰值跟踪门限的影响
+            # 限幅 FM 尖峰，减小单个"点击"对 DPLL 峰值跟踪门限的影响
             out = np.clip(out, -self.fm_clip, self.fm_clip)
         return out, rssi, rx_active
 
     def apply_bit_afc(self, raw_mean):
-        """V16.3：解码器在比特流上确认导前码后，用该段原始鉴频均值 (归一化) 修正 NCO。
+        """解码器在比特流上确认导前码后，用该段原始鉴频均值 (归一化) 修正 NCO。
         本包第一次：一次修正到位；之后：loop_gain 倍、单步 ≤ max_step。返回实际修正量 Hz。"""
         a = self.afc
         if not a.enabled:
@@ -1009,7 +1015,7 @@ class SDRFrontendFSK:
         return updated
 
 # ═══════════════════════════════════════════════════════════
-#  rtl_tcp 数据源 (来自 v12, v15固定960k)
+#  rtl_tcp 数据源
 # ═══════════════════════════════════════════════════════════
 class RTLTcpSource:
     def __init__(self, host, port, freq_hz, sample_rate, block_size, dc_offset=0.0):
@@ -1090,7 +1096,7 @@ class RTLTcpSource:
         if self._thread and self._thread.is_alive(): self._thread.join(timeout=2.0)
 
 # ═══════════════════════════════════════════════════════════
-#  DPLL + LBJ 解码 (完整保留 v12 全部改进)
+#  DPLL + LBJ 解码
 # ═══════════════════════════════════════════════════════════
 def _popcount32(x):
     x=(x&0xFFFFFFFF); x=x-((x>>1)&0x55555555); x=(x&0x33333333)+((x>>2)&0x33333333)
@@ -1118,7 +1124,7 @@ def _build_syndrome_lut2():
 
 def _dpll_process_chunk(bb, n, nco_phase, nco_step, pll_int, pk_mx, pk_mn, lh, lc, hyst=0.03,
                         fixed_th=None):
-    """fixed_th=None：判决门限取峰值跟踪中点 (V16)；给定数值：门限固定为该值 (V16.3 锁定后用 0)。
+    """fixed_th=None：判决门限取峰值跟踪中点；给定数值：门限固定为该值 (AFC 锁定后用 0)。
     峰值跟踪始终运行，用于计算迟滞量。返回值末尾多一个列表：每个比特的采样点下标。"""
     import array as _arr
     bits = _arr.array('b'); ba = bits.append
@@ -1142,7 +1148,7 @@ def _dpll_process_chunk(bb, n, nco_phase, nco_step, pll_int, pk_mx, pk_mn, lh, l
 
         th = fth if use_fixed else (_mx + _mn) * 0.5
         amp = max(1e-6, _mx - _mn)
-        # v15: 固定 0.03 在弱信号时过大；改为随摆幅自适应，并限制上下限。
+        # 迟滞随 FM 摆幅自适应，并限制上下限。
         h = max(0.006, min(hyst, 0.15 * amp))
         if val > th + h:
             hb = 1
@@ -1186,7 +1192,6 @@ class LBJRealtimeDecoder:
         self.bch_max_2bit = int(bch_max_2bit)
         self.bch_last_fix = 0
         self.current_msg_2bit = 0
-        # ---- V16.3 (对照 SX1276) ----
         # A. 比特级导前码检测：在 DPLL 输出的比特流上找 24 bit 的 1010 图样 (容错 2 bit)，
         #    找到后用这 24 bit 对应的原始鉴频输出求均值，作为频偏估计交给前端做 AFC。
         self.preamble_afc = bool(preamble_afc)
@@ -1198,10 +1203,10 @@ class LBJRealtimeDecoder:
         self.rb = np.zeros(self.RB_N, dtype=np.float32); self.rb_abs = 0
         # B. 同步字之后冻结 AFC/DC，直到本批结束后 64 bit 内没有新的同步字
         self.afc_freeze_on = bool(afc_freeze)
-        # C. 锁定 (比特级 AFC 已执行) 后，DPLL 判决门限固定为 0，不再用峰值跟踪中点
+        # C. 锁定 (比特级 AFC 已执行) 后，DPLL 判决门限固定为 0
         self.slicer_zero = bool(slicer_zero)
         self._reset_v163_state()
-        # ---- V16.4 兼容地址字校验位不规范的电台 ----
+        # 兼容地址字校验位不规范的电台
         # 1234000~1234007 共用 18 位地址 154250，详细报文 1234002 的地址字必须在第 2 帧。
         # 部分电台发的这个地址字，第 1~21 位数据正确，但 BCH 校验位不符合规范。
         # 开启后：第 2 帧地址字 BCH 不通过时，若数据位与预期完全一致且偶校验正确，则接受，并打"非标"标记。
@@ -1213,7 +1218,7 @@ class LBJRealtimeDecoder:
         self.nonstd_count = 0            # 按"非标"规则接受的地址字计数 (统计用)
         taps=ssig.firwin(numtaps=31,cutoff=1200,fs=fs,window=('gaussian',7.0))
         self.b_smooth=taps/np.sum(taps); self.zi_smooth=ssig.lfilter_zi(self.b_smooth,1.0)*0.0
-        self.GDELAY=(len(self.b_smooth)-1)//2   # V16.3：高斯平滑群时延 (样点)
+        self.GDELAY=(len(self.b_smooth)-1)//2   # 高斯平滑群时延 (样点)
         self.nco_phase,self.nco_step=0.0,baud_rate/fs
         self.pll_integrator=0.0; self.peak_max=self.peak_min=0.0
         self.last_hard_bit=self.last_bit_clk=0
@@ -1221,8 +1226,14 @@ class LBJRealtimeDecoder:
         self.state=self.shift_reg=self.cw_bit_count=0; self.pol=1
         self.word_count=self.frame_pos=0; self.in_message=False
         self.current_addr=self.current_func=0; self.current_msg_cws_int=[]
-        self.hunt_timeout=0; self.sessions={}; self.last_train=None
-        self.last_warn_time=0.0; self.last_intent_time=0.0; self.current_msg_has_error=False
+        self.hunt_timeout=0
+        # 车次配对
+        self.sessions = {}            # 车次会话：键为车次号；88888/99998 为"车次#机车号"；车次未知为"?#机车号"
+        self.loco_table = {}          # 机车号表：8 位机车号 → {"key": 会话键, "direction": 方向, "timestamp": 时间}
+        self.batch_no = 0             # 批次号：每检到一次同步字加 1
+        self.current_msg_batch = -1   # 当前报文地址字所在的批次号
+        self.last_short = None        # 最近一条短报文 (含批次号)，供同批次详细报文配对
+        self.last_warn_time=0.0; self.current_msg_has_error=False
         self.locos={1:'解放',3:'前进',5:'建设',6:'KD7',55:'蓝箭控车',81:'东风21',101:'东风',102:'东风2',
             103:'东风3',104:'东风4',105:'东风4客',106:'东风4C',107:'东风5',108:'东风5宽',109:'东风6',110:'东风7',
             111:'东风8',112:'东风9',113:'东风10',114:'东方红1',115:'东方红2',116:'东方红3',117:'东方红5',118:'北京',
@@ -1303,6 +1314,8 @@ class LBJRealtimeDecoder:
         self._reset_v163_state()
         self.batch_lbj_func = None
         self.current_msg_nonstd = False
+        # 门控释放后不再与之前的短报文配对 (车次会话和机车号表保留)
+        self.last_short = None
         self.reset_dpll_soft()
         self.zi_smooth = ssig.lfilter_zi(self.b_smooth, 1.0) * 0.0
         self.state = 0
@@ -1330,7 +1343,7 @@ class LBJRealtimeDecoder:
         return ''.join(chars)
     def _lbj_addr_compat(self, raw, corrected, is_valid):
         """
-        V16.4：兼容 1234002 地址字校验位不规范的电台。
+        兼容 1234002 地址字校验位不规范的电台。
         raw:       收到的原始 32 bit 码字 (已按极性翻转)
         corrected: BCH 解码后的码字
         is_valid:  BCH 是否通过
@@ -1379,7 +1392,7 @@ class LBJRealtimeDecoder:
         return True
 
     def bch_decode_fast(self, cw_val):
-        """BCH 解码。bch_t=1: 与 V16 完全相同 (单 bit 纠错，不看偶校验)。
+        """BCH 解码。bch_t=1: 单 bit 纠错，不看偶校验。
         bch_t=2: 扩展码 (32,21,6)，BCH 部分纠 ≤2 bit，再用 bit0 偶校验核对：
           BCH 纠正 w 位后整字校验通过 → 总错 w；不通过 → 校验位本身也错，总错 w+1。
           总错 ≤2 接受 (必要时一并修正校验位)，=3 判为不可纠，可检出全部 3 bit 错误。"""
@@ -1411,28 +1424,18 @@ class LBJRealtimeDecoder:
             self.current_msg_2bit+=1
             if 0<=self.bch_max_2bit<self.current_msg_2bit:
                 self.current_msg_has_error=True
-    def send_local_intent(self, train, direction, speed, position, loco, loco_code, route, category):
-        if os.name=='nt' or train in ("----",""): return
-        ct=time.time()
-        if ct-self.last_intent_time<3.0: return
-        self.last_intent_time=ct
-        def _s():
-            try: subprocess.run(["am","broadcast","--user","0","-a","com.train.alert","-p","com.arlosoft.macrodroid",
-                "-e","train",str(train),"-e","dir",str(direction),"-e","speed",str(speed),"-e","pos",str(position),
-                "-e","loco",str(loco),"-e","code",str(loco_code),"-e","route",str(route),"-e","cat",str(category)],
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=2)
-            except: pass
-        try: threading.Thread(target=_s).start()
-        except: pass
     def emit_warning(self, func):
+        """错包预警：在屏幕上提示。"""
         now=time.time()
         if now-self.last_warn_time<1.0: return
         self.last_warn_time=now
         d="下行" if func==1 else "上行" if func==3 else "未知"
         DASHBOARD_DATA["warning"]=f"\033[5m\033[41m\033[97m ⚠ 探测到{d}信号 干扰严重 \033[0m"
         DASHBOARD_DATA["warning_time"]=now
-        self.send_local_intent(train="⚠弱信号",direction=d,speed="---",position="---.-",
-            loco="信号受干扰",loco_code="---",route="----",category="错包预警")
+
+    def on_display(self):
+        """仪表盘显示一条新的列车信息后调用。默认什么也不做；--batch 回放时替换为打印。"""
+        pass
 
     def process_chunk(self, audio_chunk, dc_used=0.0):
         """dc_used：前端本块减掉的 FM 域 DC，用来还原原始鉴频值 (比特级 AFC 估计频偏用)。"""
@@ -1458,7 +1461,7 @@ class LBJRealtimeDecoder:
 
     def process_bit_streaming(self, bit):
         self.shift_reg=((self.shift_reg<<1)|bit)&0xFFFFFFFF
-        # V16.3：锁定后 1 s (1200 bit) 内既无同步也无新导前码 → 解除锁定 (噪声误检或包已结束)
+        # 锁定后 1 s (1200 bit) 内既无同步也无新导前码 → 解除锁定 (噪声误检或包已结束)
         if self.state==1: self.quiet_bits=0
         else: self.quiet_bits+=1
         if self.locked and self.quiet_bits>1200:
@@ -1469,10 +1472,14 @@ class LBJRealtimeDecoder:
                 self.pol,self.state=1,1; self.word_count=self.frame_pos=self.cw_bit_count=self.hunt_timeout=0
                 self.idle_bits=0
                 self.batch_lbj_func = None
+                # 新的一批开始，批次号加 1
+                self.batch_no += 1
             elif _popcount32(self.shift_reg^self.SYNC_INV)<=2:
                 self.pol,self.state=-1,1; self.word_count=self.frame_pos=self.cw_bit_count=self.hunt_timeout=0
                 self.idle_bits=0
                 self.batch_lbj_func = None
+                # 新的一批开始，批次号加 1
+                self.batch_no += 1
             if self.in_message:
                 self.hunt_timeout+=1
                 if self.hunt_timeout>64: self.trigger_lbj_parse()
@@ -1483,14 +1490,16 @@ class LBJRealtimeDecoder:
                 raw=self.shift_reg if self.pol==1 else (~self.shift_reg&0xFFFFFFFF)
                 corrected,is_bch_valid=self.bch_decode_fast(raw)
                 self.frame_pos+=1; self.word_count+=1
-                # V16.4：第 2 帧地址字的非标准校验位兼容
+                # 第 2 帧地址字的非标准校验位兼容
                 nonstd = False
                 if self.addr_compat:
                     corrected, is_bch_valid, nonstd = self._lbj_addr_compat(raw, corrected, is_bch_valid)
                 if _popcount32(corrected^self.SYNC_STD)<=2:
                     self.word_count = 0
                     self.frame_pos = 0
-                    self.batch_lbj_func = None   # 新的一批开始
+                    self.batch_lbj_func = None
+                    # 批次中途直接接上的同步字，也算新的一批
+                    self.batch_no += 1
                 elif _popcount32(corrected^self.IDLE_WORD)<=2:
                     if self.in_message: self.trigger_lbj_parse()
                 elif (corrected>>31)==0:
@@ -1499,9 +1508,11 @@ class LBJRealtimeDecoder:
                     self.current_addr=((corrected>>13)&0x3FFFF)*8+(self.frame_pos-1)//2
                     self.current_msg_cws_int=[]; self.in_message=True; self.current_msg_has_error=not is_bch_valid
                     self.current_msg_2bit=0; self._note_bch_fix()
-                    # V16.4：记录本报文地址字是否按"非标"规则接受
+                    # 记录本报文地址字是否按"非标"规则接受
                     self.current_msg_nonstd = nonstd
-                    # V16.4：记录本批短报文 (第 0 帧) 地址字的功能码，供核对详细报文地址字
+                    # 记录本报文地址字所在的批次号，用于同批次配对
+                    self.current_msg_batch = self.batch_no
+                    # 记录本批短报文 (第 0 帧) 地址字的功能码，供核对详细报文地址字
                     addr_frame = (self.frame_pos - 1) // 2
                     addr18 = (corrected >> 13) & 0x3FFFF
                     if is_bch_valid and addr_frame == 0 and addr18 == self.LBJ_ADDR18:
@@ -1545,101 +1556,328 @@ class LBJRealtimeDecoder:
         valid=DASHBOARD_DATA["train"]!="----"
         want=(not UI_STATE["keywords"]) or DASHBOARD_DATA["is_hit"]
         if valid and want:
-            self.send_local_intent(train=DASHBOARD_DATA["train"],direction=DASHBOARD_DATA["direction"],
-                speed=DASHBOARD_DATA["speed"],position=DASHBOARD_DATA["position"],
-                loco=DASHBOARD_DATA["loco"],loco_code=DASHBOARD_DATA["loco_code"],
-                route=DASHBOARD_DATA["route"],category=DASHBOARD_DATA["category"])
+            self.on_display()
         return True
 
-    def decode_lbj(self, bcd, valid_for_eta=True):
-        addr,func=self.current_addr,self.current_func; ct=CLOCK()
-        if addr==1234008 or (addr in (1233999,1234000) and func==0 and len(bcd)==5 and bcd[0] in ('-','*') and bcd[4]!='-'): return
-        is_short=addr in (1233999,1234000) and len(bcd)>=15
-        is_merged=addr in (1233999,1234000,1234002) and len(bcd)>=65
-        is_standalone=addr in (1234001,1234002) and len(bcd)<65
-        base_train=None
-        if is_short:
-            raw=bcd[0:5].strip()
-            if UI_STATE["strict_filter"]: base_train=raw if re.match(r'^[A-Za-z0-9]+$',raw) else "----"
-            else: base_train=raw if '*' not in raw and '-' not in raw else "----"
-            self.last_train=base_train
-            direction='下行' if func==1 else '上行' if func==3 else f"未知({func})"
-            rs=bcd[6:9].replace(' ','0').replace('U','0').replace('*','0')
-            speed=str(int(rs)) if rs.isdigit() and 0<=int(rs)<=400 else "---"
-            pr=bcd[10:15]
-            if any(c in pr for c in ['*','-','X','U']): position="---.-"
-            else: ps=pr.replace(' ','0'); position=f"{ps[0:4]}.{ps[4]}" if ps.isdigit() else "---.-"
-            if base_train not in self.sessions:
-                self.sessions[base_train]={"base_train":base_train,"prefix":"","direction":direction,"speed":speed,"position":position,"loco":"----","loco_code":"---","route":"----","route_valid":False,"is_detailed":False,"addr_nonstd":False}
+    # ═══════════════════════════════════════════════════════
+    #  车次配对
+    #  一次发送 = 一个导前码 + 一个批次：
+    #    码字 0     地址 1234000 (第 0 帧)   码字 1~3   短报文 (车次/速度/公里标)
+    #    码字 4     地址 1234002 (第 2 帧)   码字 5~14  详细报文 (车种/机车号/线路/经纬度)
+    #  详细报文本身没有车次号，只能靠以下两种方式找到所属车次：
+    #    1) 同批次配对：同一个同步字之后的短报文，方向一致、车次能正常解析；
+    #    2) 机车号匹配：同批次没有可用短报文时，用 8 位机车号查机车号表。
+    #  两种都找不到就显示"车次未知"。
+    # ═══════════════════════════════════════════════════════
+    SESSION_KEEP_S = 120.0                  # 车次会话、机车号表的保留时间 (s)
+    SPECIAL_TRAINS = ("88888", "99998")     # 不明车次 / 出入库检测：多台机车可能同时使用同一车次号
+    UNKNOWN_KEY_PREFIX = "?#"               # "车次未知"条目的会话键前缀，后接 8 位机车号
+
+    @staticmethod
+    def _direction_text(func):
+        """功能码 → 方向文字：1 下行，3 上行。"""
+        if func == 1:
+            return '下行'
+        if func == 3:
+            return '上行'
+        return f"未知({func})"
+
+    @staticmethod
+    def _new_session(base_train, direction, unknown=False):
+        """新建一个车次会话。unknown=True 表示"车次未知"条目 (只有详细报文)。"""
+        return {
+            "base_train": base_train,     # 车次号数字部分 (来自短报文)
+            "prefix": "",                 # 车种前缀 (来自详细报文，如 D/K)
+            "direction": direction,
+            "speed": "---",
+            "position": "---.-",
+            "loco": "----",
+            "loco_code": "---",
+            "route": "----",
+            "route_valid": False,
+            "is_detailed": False,
+            "addr_nonstd": False,
+            "unknown": unknown,
+            "loco8": None,                # 已登记到机车号表的 8 位机车号
+            "short_batch": -1,            # 最近一次更新本会话的短报文所在批次号
+            "timestamp": 0.0,
+        }
+
+    def _parse_short(self, bcd, func):
+        """解析短报文：返回 (车次, 方向, 速度, 公里标)。车次无法解析时返回 "----"。"""
+        raw = bcd[0:5].strip()
+        if UI_STATE["strict_filter"]:
+            if re.match(r'^[A-Za-z0-9]+$', raw):
+                base_train = raw
             else:
-                s=self.sessions[base_train]
-                if direction!='未知' and not direction.startswith('未知'): s["direction"]=direction
-                if speed!="---": s["speed"]=speed
-                if position!="---.-": s["position"]=position
-            self.sessions[base_train]["timestamp"]=ct
-        if is_merged or is_standalone:
-            tid=base_train if is_merged else self.last_train
-            if tid and tid in self.sessions:
-                if is_standalone and (ct-self.sessions[tid]["timestamp"]>2.0): pass
+                base_train = "----"
+        else:
+            if raw and '*' not in raw and '-' not in raw:
+                base_train = raw
+            else:
+                base_train = "----"
+        direction = self._direction_text(func)
+        rs = bcd[6:9].replace(' ', '0').replace('U', '0').replace('*', '0')
+        if rs.isdigit() and 0 <= int(rs) <= 400:
+            speed = str(int(rs))
+        else:
+            speed = "---"
+        pr = bcd[10:15]
+        position = "---.-"
+        if not any(c in pr for c in ['*', '-', 'X', 'U']):
+            ps = pr.replace(' ', '0')
+            if ps.isdigit():
+                position = f"{ps[0:4]}.{ps[4]}"
+        return base_train, direction, speed, position
+
+    def _parse_detail(self, buf):
+        """
+        解析 50 字符的详细报文，返回字段字典：
+          prefix     字符 0~3，2 个 ASCII 字符，车种前缀
+          loco/loco_code  字符 4~11，型号 3 位 + 车号 5 位
+          loco8      8 位全是数字时为机车号字符串，否则 None (不能用来匹配)
+          route      字符 14~29，GBK 8 字节，线路名
+        """
+        ih = ''.join(self.bcd_to_hex_char(c) for c in buf)
+        lc = ''
+        if len(ih) >= 6:
+            try:
+                c1 = int(ih[0:2], 16)
+                c2 = int(ih[2:4], 16)
+                if UI_STATE["strict_filter"]:
+                    if c1 in range(48, 58) or c1 in range(65, 91):
+                        lc += chr(c1)
+                    if c2 in range(48, 58) or c2 in range(65, 91):
+                        lc += chr(c2)
                 else:
-                    buf=bcd[-50:]; ih=''.join(self.bcd_to_hex_char(c) for c in buf)
-                    lc=''
-                    if len(ih)>=6:
-                        try:
-                            c1,c2=int(ih[0:2],16),int(ih[2:4],16)
-                            if UI_STATE["strict_filter"]:
-                                if c1 in range(48,58) or c1 in range(65,91): lc+=chr(c1)
-                                if c2 in range(48,58) or c2 in range(65,91): lc+=chr(c2)
-                            else:
-                                if 31<c1<127 and c1 not in (34,44): lc+=chr(c1)
-                                if 31<c2<127 and c2 not in (34,44): lc+=chr(c2)
-                        except: pass
-                    lc=lc.replace(" ","").strip()
-                    lr=buf[4:12] if len(buf)>=12 else ""
-                    lm,lk="----","---"
-                    if len(lr)>=3:
-                        cp,np_=lr[0:3],lr[3:].strip()
-                        if cp.isdigit():
-                            lk=cp; ti=int(cp); ln=self.locos.get(ti,'未知型号')
-                            if UI_STATE["strict_filter"]:
-                                if not np_.isdigit(): np_="----"
-                            else:
-                                if any(c in np_ for c in ['*','-','X',' ']) or not np_: np_="----"
-                            lm=f"{ln}-{np_}"
-                    ru="----"
-                    if len(ih)>=30:
-                        try:
-                            rb=bytes.fromhex(ih[14:30]); dec=rb.decode('gbk',errors='ignore').replace('\x00','').strip()
-                            if UI_STATE["strict_filter"]:
-                                if dec and re.match(r'^[\u4e00-\u9fa5A-Za-z0-9\-\s]+$',dec): ru=dec
-                            else:
-                                if dec and re.search(r'[\u4e00-\u9fa5a-zA-Z0-9]',dec): ru=dec
-                        except: pass
-                    if lc: self.sessions[tid]["prefix"]=lc
-                    if lm!="----": self.sessions[tid]["loco"]=lm; self.sessions[tid]["loco_code"]=lk
-                    if valid_for_eta and ru!="----" and ArrivalEstimator.is_reliable_route_text(ru):
-                        self.sessions[tid]["route"]=ru
-                        self.sessions[tid]["route_valid"]=True
-                    self.sessions[tid]["is_detailed"]=True; self.sessions[tid]["timestamp"]=ct
-                    # V16.4：详细报文的地址字是否按"非标"规则接受
-                    self.sessions[tid]["addr_nonstd"] = bool(self.current_msg_nonstd)
-        aid=base_train if is_short else self.last_train
-        if aid and aid in self.sessions:
-            s=self.sessions[aid]; ft=f"{s['prefix']}{s['base_train']}".replace(" ","").strip()
-            LATEST_RAW_DATA.update({"train":ft,"direction":s["direction"],"speed":s["speed"],
-                "position":s["position"],"loco":s["loco"],"loco_code":s["loco_code"],
-                "route":s["route"],"route_valid":bool(s.get("route_valid", False)),"is_detailed":s["is_detailed"],
-                "addr_nonstd":bool(s.get("addr_nonstd", False))})
-            updated_ui = self.check_filter_and_update_ui()
-            if updated_ui and self.arrival_estimator is not None:
-                route_ok = bool(valid_for_eta and s.get("route_valid", False))
-                self.arrival_estimator.update_from_dashboard(good_data=route_ok, now=ct)
-        for k in [k for k,v in self.sessions.items() if ct-v["timestamp"]>10]:
+                    if 31 < c1 < 127 and c1 not in (34, 44):
+                        lc += chr(c1)
+                    if 31 < c2 < 127 and c2 not in (34, 44):
+                        lc += chr(c2)
+            except ValueError:
+                pass
+        lc = lc.replace(" ", "").strip()
+        lr = buf[4:12] if len(buf) >= 12 else ""
+        lm = "----"
+        lk = "---"
+        if len(lr) >= 3:
+            cp = lr[0:3]
+            np_ = lr[3:].strip()
+            if cp.isdigit():
+                lk = cp
+                ln = self.locos.get(int(cp), '未知型号')
+                if UI_STATE["strict_filter"]:
+                    if not np_.isdigit():
+                        np_ = "----"
+                else:
+                    if any(c in np_ for c in ['*', '-', 'X', ' ']) or not np_:
+                        np_ = "----"
+                lm = f"{ln}-{np_}"
+        loco8 = lr if (len(lr) == 8 and lr.isdigit()) else None
+        ru = "----"
+        if len(ih) >= 30:
+            try:
+                rb = bytes.fromhex(ih[14:30])
+                dec = rb.decode('gbk', errors='ignore').replace('\x00', '').strip()
+                if UI_STATE["strict_filter"]:
+                    if dec and re.match(r'^[一-龥A-Za-z0-9\-\s]+$', dec):
+                        ru = dec
+                else:
+                    if dec and re.search(r'[一-龥a-zA-Z0-9]', dec):
+                        ru = dec
+            except ValueError:
+                pass
+        return {"prefix": lc, "loco": lm, "loco_code": lk, "loco8": loco8, "route": ru}
+
+    @staticmethod
+    def _apply_short(sess, direction, speed, position, batch, ct):
+        """把短报文内容写入会话；无效字段不覆盖旧值。"""
+        if not direction.startswith('未知'):
+            sess["direction"] = direction
+        if speed != "---":
+            sess["speed"] = speed
+        if position != "---.-":
+            sess["position"] = position
+        sess["short_batch"] = batch
+        sess["timestamp"] = ct
+
+    def _apply_detail(self, sess, d, valid_for_eta, ct):
+        """把详细报文内容写入会话。"""
+        if d["prefix"]:
+            sess["prefix"] = d["prefix"]
+        if d["loco"] != "----":
+            sess["loco"] = d["loco"]
+            sess["loco_code"] = d["loco_code"]
+        if valid_for_eta and d["route"] != "----" and ArrivalEstimator.is_reliable_route_text(d["route"]):
+            sess["route"] = d["route"]
+            sess["route_valid"] = True
+        sess["is_detailed"] = True
+        # 详细报文的地址字是否按"非标"规则接受
+        sess["addr_nonstd"] = bool(self.current_msg_nonstd)
+        sess["timestamp"] = ct
+
+    def _bind_loco(self, loco8, key, direction, ct):
+        """
+        登记机车号表：loco8 → 车次会话 key。
+        - 同一机车号原来对应别的车次 (如中途改车次)：以本次为准，从旧车次下移走；
+        - 本车次原来登记的其他机车号作废；
+        - 该机车号的"车次未知"条目并入本车次 (删除)。
+        """
+        old = self.loco_table.get(loco8)
+        if old is not None and old["key"] != key:
+            old_sess = self.sessions.get(old["key"])
+            if old_sess is not None and old_sess.get("loco8") == loco8:
+                old_sess["loco8"] = None
+        sess = self.sessions[key]
+        prev = sess.get("loco8")
+        if prev and prev != loco8:
+            ent = self.loco_table.get(prev)
+            if ent is not None and ent["key"] == key:
+                del self.loco_table[prev]
+        sess["loco8"] = loco8
+        self.loco_table[loco8] = {"key": key, "direction": direction, "timestamp": ct}
+        unknown_key = self.UNKNOWN_KEY_PREFIX + loco8
+        if unknown_key in self.sessions:
+            del self.sessions[unknown_key]
+
+    def _special_key(self, base_train, loco8, ct):
+        """
+        88888 / 99998 按"车次 + 机车号"区分。
+        短报文先按车次号建会话；同批次详细报文给出机车号后，把本批次的短报文内容转到 "车次#机车号" 会话。
+        """
+        key = f"{base_train}#{loco8}"
+        ls = self.last_short
+        if key not in self.sessions:
+            self.sessions[key] = self._new_session(base_train, ls["direction"])
+        self._apply_short(self.sessions[key], ls["direction"], ls["speed"], ls["position"], ls["batch"], ct)
+        # 按车次号建的会话如果只是本批次刚建/刚更新的，删掉，避免同一台机车显示两条
+        plain = self.sessions.get(base_train)
+        if plain is not None and plain.get("short_batch") == ls["batch"] and plain.get("loco8") is None:
+            del self.sessions[base_train]
+        return key
+
+    def _handle_detail(self, buf, func, valid_for_eta, ct):
+        """
+        处理详细报文，返回要显示的会话 key；None 表示丢弃不显示。
+        """
+        d = self._parse_detail(buf)
+        direction = self._direction_text(func)
+        loco8 = d["loco8"]
+        ls = self.last_short
+        # 1) 同批次配对
+        paired = (ls is not None
+                  and ls["batch"] == self.current_msg_batch
+                  and ls["direction"] == direction
+                  and ls["key"] in self.sessions)
+        if paired:
+            key = ls["key"]
+            if ls["train"] in self.SPECIAL_TRAINS and valid_for_eta and loco8 is not None:
+                key = self._special_key(ls["train"], loco8, ct)
+            self._apply_detail(self.sessions[key], d, valid_for_eta, ct)
+            # 短报文和详细报文都没有错码字，才登记机车号表
+            if valid_for_eta and ls["ok"] and loco8 is not None:
+                self._bind_loco(loco8, key, direction, ct)
+            return key
+        # 以下为同批次没有可用短报文：有错码字或机车号不完整的详细报文不参与匹配，直接丢弃
+        if not valid_for_eta or loco8 is None:
+            return None
+        # 2) 机车号匹配：8 位相同、方向相同、未过期
+        ent = self.loco_table.get(loco8)
+        if ent is not None and ent["key"] in self.sessions and ct - ent["timestamp"] <= self.SESSION_KEEP_S:
+            sess = self.sessions[ent["key"]]
+            if sess["direction"] == direction:
+                self._apply_detail(sess, d, valid_for_eta, ct)
+                ent["timestamp"] = ct
+                return ent["key"]
+        # 3) 匹配不到：显示为"车次未知"，以机车号为标识
+        key = self.UNKNOWN_KEY_PREFIX + loco8
+        if key not in self.sessions:
+            self.sessions[key] = self._new_session("", direction, unknown=True)
+        sess = self.sessions[key]
+        sess["direction"] = direction
+        self._apply_detail(sess, d, valid_for_eta, ct)
+        return key
+
+    def _display_session(self, key, valid_for_eta, ct):
+        """把会话内容送到仪表盘，并更新到达时间估算。"""
+        s = self.sessions[key]
+        if s.get("unknown"):
+            ft = "车次未知"
+            if s["prefix"]:
+                ft = f"车次未知({s['prefix']})"
+        else:
+            ft = f"{s['prefix']}{s['base_train']}".replace(" ", "").strip()
+        LATEST_RAW_DATA.update({
+            "train": ft,
+            "direction": s["direction"],
+            "speed": s["speed"],
+            "position": s["position"],
+            "loco": s["loco"],
+            "loco_code": s["loco_code"],
+            "route": s["route"],
+            "route_valid": bool(s.get("route_valid", False)),
+            "is_detailed": s["is_detailed"],
+            "addr_nonstd": bool(s.get("addr_nonstd", False)),
+        })
+        updated_ui = self.check_filter_and_update_ui()
+        if updated_ui and self.arrival_estimator is not None:
+            route_ok = bool(valid_for_eta and s.get("route_valid", False))
+            self.arrival_estimator.update_from_dashboard(good_data=route_ok, now=ct)
+
+    def _expire_sessions(self, ct):
+        """清理超过保留时间的车次会话和机车号表。"""
+        old_keys = [k for k, v in self.sessions.items() if ct - v["timestamp"] > self.SESSION_KEEP_S]
+        for k in old_keys:
             del self.sessions[k]
-            if self.last_train==k: self.last_train=None
+        old_locos = [k for k, v in self.loco_table.items()
+                     if ct - v["timestamp"] > self.SESSION_KEEP_S or v["key"] not in self.sessions]
+        for k in old_locos:
+            del self.loco_table[k]
+
+    def decode_lbj(self, bcd, valid_for_eta=True):
+        addr = self.current_addr
+        func = self.current_func
+        ct = CLOCK()
+        # 时钟校准报文：不处理
+        if addr == 1234008:
+            return
+        if addr in (1233999, 1234000) and func == 0 and len(bcd) == 5 and bcd[0] in ('-', '*') and bcd[4] != '-':
+            return
+        is_short = addr in (1233999, 1234000) and len(bcd) >= 15
+        is_merged = addr in (1233999, 1234000) and len(bcd) >= 65      # 短报文后面直接接着详细报文
+        is_standalone = addr in (1234001, 1234002) and len(bcd) < 65
+        show_key = None
+        if is_short:
+            base_train, direction, speed, position = self._parse_short(bcd, func)
+            key = base_train
+            if key not in self.sessions:
+                self.sessions[key] = self._new_session(base_train, direction)
+            self._apply_short(self.sessions[key], direction, speed, position, self.current_msg_batch, ct)
+            show_key = key
+            # 记下本批次的短报文，供同批次的详细报文配对；车次无法解析的不参与配对
+            if base_train != "----":
+                self.last_short = {
+                    "batch": self.current_msg_batch,
+                    "key": key,
+                    "train": base_train,
+                    "direction": direction,
+                    "speed": speed,
+                    "position": position,
+                    "ok": bool(valid_for_eta),
+                }
+        if is_merged:
+            # 合并格式：同一条报文里就是同一台电台的短报文 + 详细报文
+            k = self._handle_detail(bcd[-50:], func, valid_for_eta, ct)
+            if k is not None:
+                show_key = k
+        elif is_standalone:
+            show_key = self._handle_detail(bcd[-50:], func, valid_for_eta, ct)
+        if show_key is not None and show_key in self.sessions:
+            self._display_session(show_key, valid_for_eta, ct)
+        self._expire_sessions(ct)
 
 class IQFileSource:
-    """V17：回放 rtl_sdr 录制的原始 IQ 文件 (交织 uint8 I/Q，960 kS/s)。
+    """回放 rtl_sdr 录制的原始 IQ 文件 (交织 uint8 I/Q，960 kS/s)。
 
     录制示例 (中心频率 = 目标频率 - 50 kHz DC 避让)：
         rtl_sdr -f 821187500 -s 960000 -g 19.7 lbj.bin
@@ -1744,7 +1982,7 @@ def render_tall_spectrum(db_array, height=6):
     return lines
 
 # ═══════════════════════════════════════════════════════════
-#  ANSI UI (移除[]调频, 添加采样率/RSSI/阈值显示)
+#  ANSI 界面
 # ═══════════════════════════════════════════════════════════
 def draw_ansi_ui(src, frontend=None, rssi_gate=None):
     sys.stdout.write('\033[2J\033[?25l'); sys.stdout.flush()
@@ -1797,7 +2035,7 @@ def draw_ansi_ui(src, frontend=None, rssi_gate=None):
             v_mykm = fit_text(route_km_text, 10)
             lines.append(f"\033[92m到达:\033[0m {vc}{v_eta}\033[0m \033[92m本站:\033[0m {vc}{v_mykm}\033[0m")
             lines.append(f"\033[92m距离:\033[0m {vc}{fit_text(eta_dist_txt,15)}\033[0m \033[92m状态:\033[0m {vc}{eta_status}\033[0m")
-            # V16.4：详细报文地址字按"非标"规则接受时，在代号后加标记
+            # 详细报文地址字按"非标"规则接受时，在代号后加标记
             nonstd_tag = " \033[93m非标\033[0m" if DASHBOARD_DATA.get("addr_nonstd", False) else ""
             lines.append(f"\033[92m机车:\033[0m {vc}{v_loco}\033[0m \033[92m代号:\033[0m {vc}{v_code}\033[0m{nonstd_tag}")
             lines.append(f"\033[92m线路:\033[0m {vc}{v_route}\033[0m \033[92m类别:\033[0m {vc}{v_cat}\033[0m")
@@ -1951,7 +2189,7 @@ def dsp_decode_thread(src, frontend, decoder, rssi_gate=None, reset_afc_on_relea
         except Exception as e:
             DASHBOARD_DATA["warning"] = f"错误:{e}"; DASHBOARD_DATA["warning_time"] = time.time(); break
 
-        # 频谱：仍显示原始 960k IQ 的粗略频谱，仅用于看信号位置/干扰。
+        # 频谱：显示原始 960k IQ 的粗略频谱，仅用于看信号位置/干扰。
         if len(iq) >= 1024:
             n = 1024; win = np.hanning(n); seg = iq[:n] * win
             spec = np.fft.fftshift(np.fft.fft(seg))
@@ -2017,7 +2255,7 @@ def dsp_decode_thread(src, frontend, decoder, rssi_gate=None, reset_afc_on_relea
             req = decoder.pop_afc_request()
             if req is not None:
                 DASHBOARD_DATA["pre_hits_total"] = DASHBOARD_DATA.get("pre_hits_total", 0) + 1
-                # V16.3：比特级导前码确认 → 一次性 AFC；同步字之后的请求丢弃 (整包冻结)
+                # 比特级导前码确认 → 一次性 AFC；同步字之后的请求丢弃 (整包冻结)
                 if frontend.afc_mode == "bit" and frontend.afc.enabled and not decoder.afc_frozen:
                     frontend.apply_bit_afc(req)
                     decoder.locked = True
@@ -2050,17 +2288,18 @@ def run_batch(src, frontend, decoder, rssi_gate, reset_afc_on_release=True):
             if addr in LBJ_ADDRS:
                 bcd = decoder.extract_bcd(decoder.current_msg_cws_int)
                 st["lbj_err" if err else "lbj_ok"] += 1
-                # V16.4：地址字按"非标"规则接受的报文加标记
+                # 地址字按"非标"规则接受的报文加标记
                 tag = " [非标]" if getattr(decoder, "current_msg_nonstd", False) else ""
                 print(f"[{src.t:8.2f}s] {addr} F{func} {'ERR' if err else 'OK '} {bcd}{tag}")
             else:
                 st["other"] += 1
         orig_trigger()
     decoder.trigger_lbj_parse = _trigger
-    def _shown(train, direction, speed, position, loco, loco_code, route, category):
+    def _shown():
         st["shown"] += 1
-        print(f"            → {train} {direction} {speed}km/h {position}km 机车:{loco} 线路:{route}")
-    decoder.send_local_intent = _shown
+        d = DASHBOARD_DATA
+        print(f"            → {d['train']} {d['direction']} {d['speed']}km/h {d['position']}km 机车:{d['loco']} 线路:{d['route']}")
+    decoder.on_display = _shown
     if rssi_gate is not None:
         orig_update = rssi_gate.update
         def _upd(*x, **k):
@@ -2086,7 +2325,7 @@ def run_batch(src, frontend, decoder, rssi_gate, reset_afc_on_release=True):
 #  主程序
 # ═══════════════════════════════════════════════════════════
 def main():
-    p = argparse.ArgumentParser(description="SDR-LBJ V16.4 fixed 960 kS/s (SX1276 式导前码AFC/冻结/判决 + RSSI gate + route ETA)")
+    p = argparse.ArgumentParser(description="SDR-LBJ V16.5 fixed 960 kS/s (SX1276 式导前码AFC/冻结/判决 + RSSI gate + route ETA)")
     p.add_argument("-f", "--freq", type=float, default=821.2375, help="频率 MHz")
     p.add_argument("-g", "--gain", type=float, default=HW_GAIN_DB, help="增益 dB")
     p.add_argument("-p", "--ppm", type=int, default=PPM, help="PPM 校正")
@@ -2098,7 +2337,7 @@ def main():
     p.add_argument("--bw-narrow", type=float, default=DEFAULT_BW_NARROW_KHZ,
                    help="窄带解码带宽 kHz，默认 20；AFC 把频偏拉进窄带后用窄带解码。0=关闭(只用 --bw)")
     p.add_argument("--cs-threshold", type=float, default=None,
-                   help="RSSI 门控固定阈值 dB (V16 行为)。不给则使用自动底噪跟踪模式")
+                   help="RSSI 门控固定阈值 dB。不给则使用自动底噪跟踪模式")
     p.add_argument("--cs-margin", type=float, default=DEFAULT_RSSI_MARGIN_DB,
                    help="自动门控：信号高出底噪多少 dB 打开接收，默认 3.0 (释放 = 该值-1.5)")
     p.add_argument("--no-rssi-gate", action="store_true",
@@ -2118,16 +2357,16 @@ def main():
     p.add_argument("--afc-max-step", type=float, default=350.0,
                    help="AFC 精跟踪单块最大步进 Hz，默认 350")
     p.add_argument("--afc-mode", choices=("bit", "block"), default="bit",
-                   help="AFC 触发方式：bit=在比特流上确认导前码后一次性修正 (V16.3 默认，对照 SX1276)；"
-                        "block=按块统计量修正 (V16.2 行为)")
+                   help="AFC 触发方式：bit=在比特流上确认导前码后一次性修正 (默认)；"
+                        "block=按块统计量修正")
     p.add_argument("--strict-addr", action="store_true",
                    help="严格按规范：详细报文地址字 BCH 不通过即判错包，不兼容校验位不规范的电台 (默认兼容)")
     p.add_argument("--no-afc-freeze", action="store_true",
                    help="关闭同步字后的 AFC/DC 冻结 (默认冻结到本批结束)")
     p.add_argument("--slicer", choices=("zero", "peak"), default="zero",
-                   help="DPLL 判决门限：zero=比特级 AFC 锁定后固定为 0 (默认)；peak=始终用峰值跟踪中点 (V16.2)")
+                   help="DPLL 判决门限：zero=比特级 AFC 锁定后固定为 0 (默认)；peak=始终用峰值跟踪中点")
     p.add_argument("--fm-clip", type=float, default=DEFAULT_FM_CLIP,
-                   help="送 DPLL 前的 FM 限幅，默认 0.45 (≈10.8 kHz)；0=不限幅 (V16.2)")
+                   help="送 DPLL 前的 FM 限幅，默认 0.45 (≈10.8 kHz)；0=不限幅")
     p.add_argument("--iq-file", default=None,
                    help="回放 rtl_sdr 录制的 uint8 IQ 文件 (960 kS/s) 代替 rtl_tcp")
     p.add_argument("--iq-center", type=float, default=None,
@@ -2136,9 +2375,9 @@ def main():
     p.add_argument("--batch", action="store_true",
                    help="配合 --iq-file：不显示界面，逐条打印解出的报文并输出统计，便于 A/B 对比")
     p.add_argument("--afc-no-fast-acquire", action="store_true",
-                   help="关闭 V16.1 一次性捕获，退回 V16 的纯限幅步进 AFC")
+                   help="关闭一次性捕获，只用限幅步进 AFC")
     p.add_argument("--bch-t", type=int, choices=(1, 2), default=2,
-                   help="BCH 纠错能力：2=纠2bit+偶校验(默认, V16.1)，1=与V16相同的单bit纠错")
+                   help="BCH 纠错能力：2=纠2bit+偶校验(默认)，1=单bit纠错")
     p.add_argument("--bch-max-2bit", type=int, default=1,
                    help="bch-t=2 时每条报文最多允许几个码字做 2bit 修正，超出按错包处理；-1=不限，默认 1")
     p.add_argument("--keep-afc-after-packet", action="store_true",
@@ -2211,15 +2450,13 @@ def main():
                                  afc_freeze=(not a.no_afc_freeze),
                                  slicer_zero=(a.slicer == "zero"),
                                  addr_compat=(not a.strict_addr))
-    if a.iq_file:
-        decoder.send_local_intent = lambda *x, **k: None   # 回放时不发 MacroDroid 广播
     rssi_gate = RSSIGate(on_db=a.cs_threshold, hysteresis_db=a.rssi_hyst,
                          hold_ms=a.rssi_hold_ms, confirm_blocks=a.rssi_confirm_blocks,
                          enabled=(not a.no_rssi_gate),
                          auto=gate_auto, margin_db=a.cs_margin)
 
     print("="*42)
-    print("  SDR-LBJ V16.4 fixed 960k + AFC/RSSI Gate + Route ETA + Peak Frequency")
+    print("  SDR-LBJ V16.5 fixed 960k + AFC/RSSI Gate + Route ETA + Peak Frequency")
     print("="*42)
     if a.iq_file:
         print(f"  数据源: IQ 文件 {a.iq_file} ({src.total_s:.1f} s, 录制中心 {hw_tune/1e6:.6f} MHz)"
@@ -2236,10 +2473,10 @@ def main():
     else:
         print(f"  信道带宽: {a.bw:.1f} kHz" + ("  (AFC 关闭，窄带切换不可用)" if a.afc_off and 0 < a.bw_narrow < a.bw else ""))
     print(f"  AFC: {'关闭' if a.afc_off else f'开启 ±{a.afc_max:.0f} Hz, gain={a.afc_gain:.2f}, step≤{a.afc_max_step:.0f}, release_reset={not a.keep_afc_after_packet}'}")
-    print(f"  V16.3: 导前码AFC={'比特级(24bit,容错2)' if a.afc_mode=='bit' else '块统计(V16.2)'}  "
+    print(f"  V16.3: 导前码AFC={'比特级(24bit,容错2)' if a.afc_mode=='bit' else '块统计'}  "
           f"同步后冻结={'关' if a.no_afc_freeze else '开'}  判决门限={'锁定后固定0' if a.slicer=='zero' else '峰值跟踪'}  "
           f"FM限幅={'关' if a.fm_clip<=0 else f'±{a.fm_clip:.2f}'}")
-    print(f"  BCH: {f'纠2bit+偶校验 (扩展码 32,21,6), 每报文2bit修正≤{a.bch_max_2bit}' if a.bch_t==2 else '纠1bit (V16兼容)'}")
+    print(f"  BCH: {f'纠2bit+偶校验 (扩展码 32,21,6), 每报文2bit修正≤{a.bch_max_2bit}' if a.bch_t==2 else '纠1bit'}")
     print(f"  地址字: {'严格按规范' if a.strict_addr else '兼容校验位不规范的电台 (数据位完全一致时接受，显示"非标")'}")
     if a.no_rssi_gate:
         print("  RSSI门控: 关闭")
