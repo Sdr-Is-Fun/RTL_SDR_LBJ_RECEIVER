@@ -127,7 +127,7 @@ UI_STATE = {"running":True,"keywords":[],"input_mode":False,
     "details":False, "stop_notice":None, "file_done":False}
 LATEST_RAW_DATA = {"train":"----","direction":"未知","speed":"---",
     "position":"---.-","loco":"----","loco_code":"---","route":"----","route_valid":False,"is_detailed":False,"addr_nonstd":False}
-DASHBOARD_DATA = {"freq":821.2375e6,"gain":None,"tuner_name":"等待握手","gain_note":"","ppm":PPM,
+DASHBOARD_DATA = {"freq":433.0000e6,"gain":None,"tuner_name":"等待握手","gain_note":"","ppm":PPM,
     "sample_rate_k":960,"rssi":-140.0,"cs_threshold":DEFAULT_RSSI_THRESHOLD_DB,
     "rssi_gate":"OFF","rssi_hold_ms":0.0,
     "afc_hz":0.0,"afc_err_hz":0.0,"afc_score":0.0,
@@ -3258,7 +3258,7 @@ def draw_ansi_ui(src, frontend=None, rssi_gate=None):
             UI_STATE["input_mode"]=True
             sys.stdout.write('\033[2J\033[H\033[?25h'); sys.stdout.flush()
             try:
-                nk=input("\n\033[93m接收频率（MHz，如 821.2375） \033[0m")
+                nk=input("\n\033[93m接收频率（MHz，如 433.0000） \033[0m")
                 if nk.strip():
                     new_freq=float(nk.strip())*1e6; src.set_freq(new_freq); DASHBOARD_DATA["freq"]=new_freq
                     if frontend is not None: frontend.reset_afc()
@@ -3592,7 +3592,7 @@ def _make_parser(brief=False):
     common.add_argument("-h", "--help", action=_QuickHelp, nargs=0, default=argparse.SUPPRESS,
                         help="显示常用选项并退出")
     common.add_argument("--help-all", action="help", help="显示全部选项和高级设置并退出")
-    common.add_argument("-f", "--freq", type=float, default=821.2375, help="接收频率（MHz），默认 821.2375")
+    common.add_argument("-f", "--freq", type=float, default=433.0000, help="接收频率（MHz），默认 433.0000")
     common.add_argument("-g", "--gain", type=float, default=None,
                         help="接收增益（dB），留空由程序选档")
     common.add_argument("--route-km", action="append", default=[],
